@@ -5658,6 +5658,21 @@ function haCarrierLive(carrier) {
   return !!c && Date.now() - (haCarrierSeen[c] || 0) < 2 * 3600 * 1000;
 }
 
+const haMissingSince = {}; // package id -> ms when HA first stopped listing it
+const HA_MISSING_MS = Number(process.env.HA_MISSING_MS || 3600 * 1000);
+function amazonOrderId(tracking, url) {
+  const m = /^(\d{3}-\d{7}-\d{7})/.exec(tracking || '') || /[?&]orderId=(\d{3}-\d{7}-\d{7})/.exec(url || '');
+  return m ? m[1] : '';
+}
+// True when every item named in an older row's description is one of this parcel's items.
+// Item names can contain commas, so strip the known names instead of splitting.
+function itemsCovered(description, items) {
+  if (!items.length) return false;
+  let rest = String(description || '');
+  for (const it of [...items].sort((x, y) => y.length - x.length)) rest = rest.split(it).join('');
+  return rest.replace(/[\s,]/g, '') === '';
+}
+
 async function syncHaParcels() {
   const haUrl = (gs('ha_url') || '').replace(/\/$/, ''); const haToken = gs('ha_token') || '';
   if (!haUrl || !haToken) return;
@@ -5672,9 +5687,18 @@ async function syncHaParcels() {
   }
   const parcels = states.filter(s => s.entity_id.startsWith('sensor.') && s.attributes?.barcode && s.attributes?.raw
     && HA_CARRIERS.includes(s.attributes.carrier));
+  // Amazon's count of incoming parcels; vanished rows are only closed when HA's list is complete.
+  const summaryCount = {};
+  for (const s of states) if (s.entity_id.endsWith('_incoming_parcels')) {
+    const c = HA_CARRIERS.find(x => String(s.attributes?.attribution || '').includes(x));
+    if (c && !isNaN(Number(s.state))) summaryCount[c] = (summaryCount[c] || 0) + Number(s.state);
+  }
   const find = db.prepare('SELECT id, delivered FROM packages WHERE tracking_number=? ORDER BY id DESC');
   const upd = db.prepare("UPDATE packages SET carrier=?, description=?, expected_date=?, status=?, delivered=?, source='ha', track_url=?, photo_entity=? WHERE id=?");
   const ins = db.prepare("INSERT INTO packages (carrier,tracking_number,description,expected_date,status,delivered,source_subject,source,track_url,photo_entity) VALUES (?,?,?,?,?,0,'','ha',?,?)");
+  const openHa = db.prepare("SELECT id, delivered, carrier, tracking_number, description, track_url FROM packages WHERE delivered=0 AND source='ha' ORDER BY id DESC");
+  const setBarcode = db.prepare('UPDATE packages SET tracking_number=? WHERE id=?');
+  const closeAs = db.prepare('UPDATE packages SET delivered=1, status=? WHERE id=? AND delivered=0');
   let changed = 0;
   db.transaction(() => {
     for (const s of parcels) {
@@ -5685,9 +5709,26 @@ async function syncHaParcels() {
       const date = String((delivered && a.delivered_at) || a.planned_from || raw.deliveryInfo?.deliveryDate || '').slice(0, 10);
       const status = delivered ? 'Delivered' : (a.raw_status || a.status || '');
       const photo = raw.delivery_photo_entity_id || '';
-      const row = find.get(a.barcode);
+      // Amazon renames a parcel as it moves (order-item number, then shipment id, then TBA
+      // number), so the same order + items is one package however its barcode reads now.
+      const order = raw.order_id || amazonOrderId(a.barcode, a.url);
+      const same = order ? openHa.all().filter(r => r.tracking_number !== a.barcode
+        && amazonOrderId(r.tracking_number, r.track_url) === order && itemsCovered(r.description, items)) : [];
+      let row = find.get(a.barcode);
+      if (!row && same.length) { row = same.shift(); setBarcode.run(a.barcode, row.id); }
+      for (const d of same) changed += closeAs.run('Duplicate', d.id).changes;
       if (row) changed += upd.run(a.carrier, desc, date, status, delivered || row.delivered, a.url || '', photo, row.id).changes;
       else if (!delivered) { ins.run(a.carrier, a.barcode, desc, date, status, a.url || '', photo); changed++; }
+    }
+    // Parcels HA stopped listing were delivered or cancelled; close them after an hour gone.
+    const listed = new Set(parcels.map(s => s.attributes.barcode));
+    for (const r of openHa.all()) {
+      if (listed.has(r.tracking_number)) { delete haMissingSince[r.id]; continue; }
+      const c = HA_CARRIERS.find(x => x.toLowerCase() === String(r.carrier).toLowerCase());
+      const complete = c && haCarrierLive(c) && summaryCount[c] === parcels.filter(s => s.attributes.carrier === c).length;
+      if (!complete) continue;
+      haMissingSince[r.id] ??= Date.now();
+      if (Date.now() - haMissingSince[r.id] >= HA_MISSING_MS) { changed += closeAs.run('Assumed delivered', r.id).changes; delete haMissingSince[r.id]; }
     }
     // Email rows for carriers HA now reports would show twice; close them.
     for (const c of HA_CARRIERS) if (haCarrierLive(c))

@@ -7093,8 +7093,9 @@ function BillsScreen({bills,setBills,payments,setPayments,toastAdd}){
   const monthName=['January','February','March','April','May','June','July','August','September','October','November','December'][now.getMonth()];
 
   const getPeriod=b=>b.recurrence==='monthly'?currentPeriod:b.recurrence==='annual'?currentYear:b.due_date;
-  const paidSet=new Set(payments.map(p=>`${p.bill_id}_${p.period}`));
-  const isPaid=b=>paidSet.has(`${b.id}_${getPeriod(b)}`);
+  const paidMap=new Map(payments.map(p=>[`${p.bill_id}_${p.period}`,p]));
+  const isPaid=b=>paidMap.has(`${b.id}_${getPeriod(b)}`);
+  const paidBy=b=>paidMap.get(`${b.id}_${getPeriod(b)}`)?.paid_by||'';
 
   const monthTotal=bills.filter(b=>b.recurrence==='monthly').reduce((s,b)=>s+(Number(b.amount)||0),0);
   const paidCount=bills.filter(b=>isPaid(b)).length;
@@ -7109,7 +7110,7 @@ function BillsScreen({bills,setBills,payments,setPayments,toastAdd}){
         toastAdd('Failed to update','red');
       }
     }else{
-      setPayments(p=>[...p,{bill_id:b.id,period,paid_at:new Date().toISOString()}]);
+      setPayments(p=>[...p,{bill_id:b.id,period,paid_at:new Date().toISOString(),paid_by:'by hand'}]);
       const r=await api.post(`/api/bills/${b.id}/pay`,{period}).catch(e=>({error:e.message||'Failed'}));
       if(r?.error){
         setPayments(p=>p.filter(x=>!(x.bill_id===b.id&&x.period===period)));
@@ -7182,6 +7183,7 @@ function BillsScreen({bills,setBills,payments,setPayments,toastAdd}){
                       <div style={{flex:1,minWidth:0}}>
                         <div style={{fontSize:15,fontWeight:600,color:paid?A.label4:A.label1,textDecoration:paid?'line-through':'none',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{b.name}</div>
                         <div style={{fontSize:12,color:A.label5,marginTop:2}}>{dueLabel(b)}{Number(b.amount)>0?` · $${Number(b.amount).toFixed(2)}`:''}</div>
+                        {paid&&paidBy(b)&&<div style={{fontSize:11,color:A.label5,marginTop:2,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>Paid · {paidBy(b)==='by hand'||paidBy(b)==='autopay'?paidBy(b):`email from ${paidBy(b)}`}</div>}
                       </div>
                       <button onClick={()=>togglePaid(b)} style={{background:paid?A.green:A.inputBg,border:`1.5px solid ${paid?A.green:A.sep}`,borderRadius:20,padding:'5px 14px',fontSize:12,fontWeight:600,color:paid?'#fff':A.label3,cursor:'pointer',flexShrink:0,transition:'all .15s',whiteSpace:'nowrap'}}>
                         {paid?'✓ Paid':'Mark paid'}

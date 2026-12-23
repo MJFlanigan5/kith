@@ -3858,7 +3858,7 @@ app.post('/api/email/inbound', inboundRateLimit, async (req, res) => {
 
   if (DELIVERED_RE.test(subject || '')) autoDeliverPackage(pkg, subject || '');
   else if (pkg?.is_shipping) upsertPackage(pkg, subject || '');
-  if (PAID_RE.test(subject || '')) autoPayBill(bill) || payNamedBill(`${subject || ''} ${bill?.payee || ''}`);
+  if (PAID_RE.test(subject || '')) autoPayBill(bill, new Date(), String(from || '').slice(0, 200)) || payNamedBill(`${subject || ''} ${bill?.payee || ''}`, new Date(), String(from || '').slice(0, 200));
   else insertBill(bill);
 
   res.json({ ok: true });
@@ -3992,7 +3992,7 @@ app.delete('/api/bills/:id', requireAdmin, (req, res) => {
 app.post('/api/bills/:id/pay', requireAdmin, (req, res) => {
   const { period } = req.body || {};
   if (!period) return res.status(400).json({ error: 'Period required' });
-  db.prepare('INSERT OR IGNORE INTO bill_payments (bill_id, period) VALUES (?, ?)').run(Number(req.params.id), period);
+  db.prepare("INSERT OR IGNORE INTO bill_payments (bill_id, period, paid_by) VALUES (?, ?, 'by hand')").run(Number(req.params.id), period);
   res.json({ ok: true });
 });
 
@@ -5797,7 +5797,7 @@ function reconcileDeliveredPackages() {
   if (n) { console.log(`[packages] reconciled ${n} package(s), ${assumed} assumed delivered after going quiet`); broadcastSSE('packages', { action: 'reload' }); }
 }
 
-function autoPayBill(bill, when = new Date()) {
+function autoPayBill(bill, when = new Date(), by = '') {
   if (!bill?.payee) return false;
   const existing = billExists(bill.payee, bill.recurrence);
   if (!existing) return false;
@@ -5807,7 +5807,7 @@ function autoPayBill(bill, when = new Date()) {
   const period = rec === 'annual' ? String(now.getFullYear())
     : rec === 'monthly' ? `${now.getFullYear()}-${pad(now.getMonth()+1)}`
     : bill.due_date || `${now.getFullYear()}-${pad(now.getMonth()+1)}`;
-  db.prepare('INSERT OR IGNORE INTO bill_payments (bill_id, period) VALUES (?, ?)').run(existing.id, period);
+  db.prepare('INSERT OR IGNORE INTO bill_payments (bill_id, period, paid_by) VALUES (?, ?, ?)').run(existing.id, period, by);
   broadcastSSE('bills', { action: 'reload' });
   return true;
 }
@@ -5831,10 +5831,10 @@ function billNamedIn(text) {
     .sort((a, b) => billKey(b.name).length - billKey(a.name).length)[0] || null;
 }
 // `when`: when the payment email arrived (a Date), so late retries land in the right month.
-function payNamedBill(text, when = new Date()) {
+function payNamedBill(text, when = new Date(), by = '') {
   const bill = billNamedIn(text);
   if (!bill) return false;
-  db.prepare('INSERT OR IGNORE INTO bill_payments (bill_id, period) VALUES (?, ?)').run(bill.id, billPeriod(bill, when));
+  db.prepare('INSERT OR IGNORE INTO bill_payments (bill_id, period, paid_by) VALUES (?, ?, ?)').run(bill.id, billPeriod(bill, when), by);
   broadcastSSE('bills', { action: 'reload' });
   return true;
 }
@@ -5845,14 +5845,14 @@ function payNamedBill(text, when = new Date()) {
 function reconcileBillPayments() {
   let n = 0;
   const sqlDate = s => new Date(String(s).replace(' ', 'T') + (String(s).includes('Z') ? '' : 'Z'));
-  for (const u of db.prepare("SELECT id, subject, detail, created_at FROM unmatched_confirmations WHERE type='payment'").all()) {
-    if (payNamedBill(`${u.subject} ${u.detail}`, sqlDate(u.created_at))) {
+  for (const u of db.prepare("SELECT id, subject, detail, sender, created_at FROM unmatched_confirmations WHERE type='payment'").all()) {
+    if (payNamedBill(`${u.subject} ${u.detail}`, sqlDate(u.created_at), u.sender || '')) {
       db.prepare('DELETE FROM unmatched_confirmations WHERE id=?').run(u.id); n++;
     }
   }
   const now = new Date();
   const today = localDate();
-  const add = db.prepare('INSERT OR IGNORE INTO bill_payments (bill_id, period) VALUES (?, ?)');
+  const add = db.prepare("INSERT OR IGNORE INTO bill_payments (bill_id, period, paid_by) VALUES (?, ?, 'autopay')");
   for (const b of db.prepare('SELECT * FROM bills WHERE active=1 AND autopay=1').all()) {
     const due = b.recurrence === 'one-time' ? b.due_date
       : b.recurrence === 'monthly' ? `${today.slice(0, 7)}-${String(Math.min(b.due_day || 1, 28)).padStart(2, '0')}` : '';
@@ -5864,11 +5864,17 @@ function reconcileBillPayments() {
 // A payment/delivery confirmation email was detected but couldn't be matched to an
 // existing bill/package. Previously this only hit the server console — logged here
 // instead so it's actually visible (Inbox screen "Needs Review" section).
-function logUnmatched(type, subject, detail) {
-  db.prepare('INSERT INTO unmatched_confirmations (type,subject,detail) VALUES (?,?,?)').run(type, subject || '', detail || '');
+function logUnmatched(type, subject, detail, sender = '') {
+  db.prepare('INSERT INTO unmatched_confirmations (type,subject,detail,sender) VALUES (?,?,?,?)').run(type, subject || '', detail || '', sender);
   broadcastSSE('unmatched', { action: 'reload' });
 }
 const { samePackage, DELIVERED_RE, emailUpdate } = require('./package-match');
+// "Name <address>" of an IMAP envelope's sender, so a bill shows who said it was paid.
+function emailSender(envelope) {
+  const f = envelope?.from?.[0];
+  if (!f?.address) return '';
+  return (f.name ? `${f.name} <${f.address}>` : f.address).slice(0, 200);
+}
 const PAID_RE = /\b(payment received|payment confirmed|payment processed|payment accepted|payment successful|we received your payment|your payment.*processed|autopay.*confirmed|auto.?payment.*processed|thank you for your payment)\b/i;
 const SHIPPING_RE = /\b(ship(?:ped|ping|ment)?|track(?:ing)?|deliver(?:y|ed|ing)?|package|dispatch(?:ed)?|arrival|in transit|out for delivery)\b/i;
 const BILL_RE = /\b(bill|statement|invoice|payment due|amount due|minimum payment|your balance|autopay|auto-pay|past due|balance due)\b/i;
@@ -5920,9 +5926,10 @@ async function pollImap() {
         } else if (isPaid) {
           const bill = await callAiForBill(subject, body).catch(() => null);
           const sent = msg.envelope?.date ? new Date(msg.envelope.date) : new Date();
-          const resolved = autoPayBill(bill, sent) || payNamedBill(`${subject} ${bill?.payee || ''}`, sent);
-          console.log(`[imap] payment confirmation: ${resolved ? `marked paid — ${bill?.payee}` : 'no matching bill found'}`);
-          if (!resolved) logUnmatched('payment', subject, bill?.payee ? `${bill.payee}${bill.amount ? ' — $' + Number(bill.amount).toFixed(2) : ''}` : subject);
+          const from = emailSender(msg.envelope);
+          const resolved = autoPayBill(bill, sent, from) || payNamedBill(`${subject} ${bill?.payee || ''}`, sent, from);
+          console.log(`[imap] payment confirmation from ${from || 'unknown sender'}: ${resolved ? `marked paid — ${bill?.payee}` : 'no matching bill found'}`);
+          if (!resolved) logUnmatched('payment', subject, bill?.payee ? `${bill.payee}${bill.amount ? ' — $' + Number(bill.amount).toFixed(2) : ''}` : subject, from);
         } else if (isShipping) {
           const [pkg, result] = await Promise.all([
             callAiForPackage(subject, body).catch(e => { console.error('[imap] pkg AI error:', e?.message); return null; }),
@@ -6029,7 +6036,7 @@ async function scanImap30Days() {
         let body = '';
         try { const p = await simpleParser(msg.source); body = p.text || (p.html ? stripHtml(p.html) : ''); } catch {}
         _uidMark(msg.uid, mbKey);
-        batch.push({ subject, isDelivered, isPaid, isShipping, isBill, isAppt, body, sent: msg.envelope?.date ? new Date(msg.envelope.date) : new Date() });
+        batch.push({ subject, isDelivered, isPaid, isShipping, isBill, isAppt, body, sent: msg.envelope?.date ? new Date(msg.envelope.date) : new Date(), from: emailSender(msg.envelope) });
         // Deliberately capped so one scan can't run for hours against a large
         // inbox — but that means a backlog past 50 matching messages is left
         // unprocessed with no signal to the user. Surface it via `truncated`
@@ -6039,7 +6046,7 @@ async function scanImap30Days() {
     } finally { lock.release(); }
     try { await client.logout(); } catch {}
 
-    for (const { subject, isDelivered, isPaid, isShipping, isBill, isAppt, body, sent } of batch) {
+    for (const { subject, isDelivered, isPaid, isShipping, isBill, isAppt, body, sent, from } of batch) {
       if (isDelivered) {
         const pkg = await callAiForPackage(subject, body).catch(() => null);
         const resolved = autoDeliverPackage(pkg, subject);
@@ -6047,9 +6054,9 @@ async function scanImap30Days() {
         else logUnmatched('delivery', subject, pkg?.is_shipping ? `${pkg.carrier || 'Unknown carrier'} ${pkg.tracking_number || ''}`.trim() : subject);
       } else if (isPaid) {
         const bill = await callAiForBill(subject, body).catch(() => null);
-        const resolved = autoPayBill(bill, sent) || payNamedBill(`${subject} ${bill?.payee || ''}`, sent);
+        const resolved = autoPayBill(bill, sent, from) || payNamedBill(`${subject} ${bill?.payee || ''}`, sent, from);
         if (resolved) summary.bills++;
-        else logUnmatched('payment', subject, bill?.payee ? `${bill.payee}${bill.amount ? ' — $' + Number(bill.amount).toFixed(2) : ''}` : subject);
+        else logUnmatched('payment', subject, bill?.payee ? `${bill.payee}${bill.amount ? ' — $' + Number(bill.amount).toFixed(2) : ''}` : subject, from);
       } else if (isShipping) {
         const [pkg, evt] = await Promise.all([
           callAiForPackage(subject, body).catch(() => null),

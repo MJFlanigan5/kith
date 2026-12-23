@@ -285,6 +285,9 @@ try { db.exec("ALTER TABLE packages ADD COLUMN source TEXT DEFAULT 'email'"); } 
 try { db.exec("ALTER TABLE packages ADD COLUMN track_url TEXT DEFAULT ''"); } catch {}
 try { db.exec("ALTER TABLE packages ADD COLUMN photo_entity TEXT DEFAULT ''"); } catch {}
 try { db.exec('ALTER TABLE bills ADD COLUMN autopay INTEGER DEFAULT 0'); } catch {}
+// Who marked a bill paid: the payment email's sender, 'by hand' or 'autopay'.
+try { db.exec("ALTER TABLE bill_payments ADD COLUMN paid_by TEXT DEFAULT ''"); } catch {}
+try { db.exec("ALTER TABLE unmatched_confirmations ADD COLUMN sender TEXT DEFAULT ''"); } catch {}
 try { db.exec("ALTER TABLE family_members ADD COLUMN birthday TEXT DEFAULT ''"); } catch {}
 try { db.exec(`ALTER TABLE events ADD COLUMN end_time TEXT DEFAULT ''`); } catch {}
 try { db.exec(`ALTER TABLE events ADD COLUMN recurring_rule TEXT DEFAULT ''`); } catch {}

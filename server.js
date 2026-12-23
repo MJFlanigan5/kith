@@ -132,6 +132,24 @@ function requireAdmin(req, res, next) {
   } catch { res.status(401).json({ error: 'Invalid or expired token' }); }
 }
 
+// Kid mode, enforced on the server (2026-12-23): the app only shows kids the dashboard,
+// chores, grocery and calendar, but their login could still change anything through the
+// API. A kid's login may read, and change only what those screens change.
+const KID_WRITES = [
+  /^\/api\/chores\/\d+\/(done|photo)$/, /^\/api\/rewards\/\d+\/redeem$/,
+  /^\/api\/grocery(\/.*)?$/, /^\/api\/events(\/.*)?$/,
+  /^\/api\/push\/(subscribe|unsubscribe)$/, /^\/api\/auth\/login$/,
+];
+app.use('/api', (req, res, next) => {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next();
+  const token = (req.headers.authorization || '').replace('Bearer ', '');
+  let user = null;
+  try { user = token ? verifyLogin(token) : null; } catch { return next(); } // the route rejects a bad token itself
+  if (user?.role !== 'member' || user.family_role !== 'kid') return next();
+  if (KID_WRITES.some(re => re.test(req.originalUrl.split('?')[0]))) return next();
+  res.status(403).json({ error: 'Not allowed in kid mode' });
+});
+
 // Constant-time secret comparison — hash both sides to normalise length
 const { timingSafeEqual, createHash } = require('crypto');
 function safeCompare(a, b) {

@@ -13,14 +13,14 @@ docker compose up -d
 
 echo "==> Waiting for Kith to be ready..."
 for i in $(seq 1 20); do
-  if docker compose exec -T kith sqlite3 /data/kith.db "SELECT 1;" &>/dev/null; then
+  if docker compose exec -T kith node -e "require('better-sqlite3')('/data/kith.db',{readonly:true}).prepare('SELECT 1').get()" &>/dev/null; then
     break
   fi
   sleep 2
 done
 
 echo "==> Reading webhook secret from Kith DB..."
-SECRET=$(docker compose exec -T kith sqlite3 /data/kith.db "SELECT value FROM settings WHERE key='email_webhook_secret';")
+SECRET=$(docker compose exec -T kith node -e "process.stdout.write((require('better-sqlite3')('/data/kith.db',{readonly:true}).prepare(\"SELECT value FROM settings WHERE key='email_webhook_secret'\").get()||{}).value||'')")
 
 if [ -z "$SECRET" ]; then
   echo "ERROR: Could not read email_webhook_secret from Kith DB" >&2

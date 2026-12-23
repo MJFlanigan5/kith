@@ -31,7 +31,7 @@ async function boot() {
   throw new Error('server did not start\n' + log);
 }
 const stop = () => new Promise(r => { server.once('exit', r); server.kill(); });
-after(async () => { if (server && server.exitCode === null) await stop(); ha.closeAllConnections(); ha.close(); fs.rmSync(DATA_DIR, { recursive: true, force: true }); });
+after(async () => { if (server && server.exitCode === null && server.signalCode === null) await stop(); ha.closeAllConnections(); ha.close(); fs.rmSync(DATA_DIR, { recursive: true, force: true }); });
 
 test('one open row per Amazon order and items; parcels HA dropped close', async () => {
   await new Promise(r => ha.listen(0, r));

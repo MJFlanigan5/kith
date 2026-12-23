@@ -1882,6 +1882,8 @@ app.post('/api/members', requireAdmin, (req, res) => {
 
 app.delete('/api/members/:id', requireAdmin, (req, res) => {
   const id = Number(req.params.id);
+  db.transaction(() => {
+  db.prepare('DELETE FROM voice_profiles WHERE member_id=?').run(id);
   db.prepare("DELETE FROM events WHERE member_id=? AND source='birthday'").run(id);
   db.prepare('UPDATE events SET member_id=NULL WHERE member_id=?').run(id);
   db.prepare('UPDATE chores SET member_id=NULL WHERE member_id=?').run(id);
@@ -1889,6 +1891,7 @@ app.delete('/api/members/:id', requireAdmin, (req, res) => {
   db.prepare('DELETE FROM reward_redemptions WHERE member_id=?').run(id);
   db.prepare('DELETE FROM member_health WHERE member_id=?').run(id);
   db.prepare('DELETE FROM family_members WHERE id=?').run(id);
+  })();
   res.json({ ok: true });
 });
 
@@ -3573,10 +3576,15 @@ async function callAiForEvent(subject, body) {
   return callAi(sys, `Subject: ${subject}\nBody: ${body.slice(0, 3000)}`);
 }
 
+// The key for the chosen provider. Anthropic keys (saved or env) are never sent to another provider.
+function aiKeyFor(provider, getSetting) {
+  return getSetting('ai_api_key') || (provider === 'anthropic' ? getSetting('anthropic_api_key') || process.env.ANTHROPIC_API_KEY || '' : '');
+}
+
 async function callAiWithMedia(imageBase64, mimeType) {
   const getSetting = k => db.prepare('SELECT value FROM settings WHERE key=?').get(k)?.value || '';
   const provider = getSetting('ai_provider') || 'anthropic';
-  const apiKey = getSetting('ai_api_key') || process.env.ANTHROPIC_API_KEY || '';
+  const apiKey = aiKeyFor(provider, getSetting);
   if (!apiKey) return [];
   const prompt = 'Extract all calendar events from this image or document. Return JSON only, no other text.\nReturn: {"events":[{"event_name":"...","event_date":"YYYY-MM-DD or natural language","event_time":"H:MM AM/PM or All day","recurrence":"One-time|Weekly|Monthly|etc","confidence":"high|medium|low"}]}\nReturn {"events":[]} if no events found.';
   try {
@@ -3621,7 +3629,7 @@ async function callAiWithMedia(imageBase64, mimeType) {
 async function callAiForPantryPhotos(imagesBase64, mimeType) {
   const getSetting = k => db.prepare('SELECT value FROM settings WHERE key=?').get(k)?.value || '';
   const provider = getSetting('ai_provider') || 'anthropic';
-  const apiKey = getSetting('ai_api_key') || getSetting('anthropic_api_key') || process.env.ANTHROPIC_API_KEY || '';
+  const apiKey = aiKeyFor(provider, getSetting);
   if (!apiKey) return [];
   const prompt = 'These photos show groceries or pantry items, possibly the same haul spread across multiple photos. Identify each distinct item and estimate a reasonable quantity (count identical items when visibly countable, otherwise use 1). Deduplicate items that appear in more than one photo. Return JSON only, no other text.\nReturn: {"items":[{"name":"...","quantity":1,"unit":"","category":"Produce|Dairy|Meat|Grains|Snacks|Drinks|Spices|Frozen|Other"}]}\nReturn {"items":[]} if nothing recognizable is found.';
   try {
@@ -3740,7 +3748,7 @@ function parseAiJson(text) {
 async function callAi(systemPrompt, userContent) {
   const getSetting = k => db.prepare('SELECT value FROM settings WHERE key=?').get(k)?.value || '';
   const provider = getSetting('ai_provider') || 'anthropic';
-  const apiKey = getSetting('ai_api_key') || process.env.ANTHROPIC_API_KEY || '';
+  const apiKey = aiKeyFor(provider, getSetting);
   if (!apiKey) { console.warn('[ai] no API key configured'); return null; }
   try {
     let text;
@@ -5789,11 +5797,11 @@ function reconcileDeliveredPackages() {
   if (n) { console.log(`[packages] reconciled ${n} package(s), ${assumed} assumed delivered after going quiet`); broadcastSSE('packages', { action: 'reload' }); }
 }
 
-function autoPayBill(bill) {
+function autoPayBill(bill, when = new Date()) {
   if (!bill?.payee) return false;
   const existing = billExists(bill.payee, bill.recurrence);
   if (!existing) return false;
-  const now = new Date();
+  const now = when;
   const pad = n => String(n).padStart(2, '0');
   const rec = bill.recurrence || 'monthly';
   const period = rec === 'annual' ? String(now.getFullYear())
@@ -5911,7 +5919,8 @@ async function pollImap() {
           if (!resolved) logUnmatched('delivery', subject, pkg?.is_shipping ? `${pkg.carrier || 'Unknown carrier'} ${pkg.tracking_number || ''}`.trim() : subject);
         } else if (isPaid) {
           const bill = await callAiForBill(subject, body).catch(() => null);
-          const resolved = autoPayBill(bill) || payNamedBill(`${subject} ${bill?.payee || ''}`);
+          const sent = msg.envelope?.date ? new Date(msg.envelope.date) : new Date();
+          const resolved = autoPayBill(bill, sent) || payNamedBill(`${subject} ${bill?.payee || ''}`, sent);
           console.log(`[imap] payment confirmation: ${resolved ? `marked paid — ${bill?.payee}` : 'no matching bill found'}`);
           if (!resolved) logUnmatched('payment', subject, bill?.payee ? `${bill.payee}${bill.amount ? ' — $' + Number(bill.amount).toFixed(2) : ''}` : subject);
         } else if (isShipping) {
@@ -5955,6 +5964,7 @@ async function pollImap() {
     await client.logout();
   } catch (e) {
     console.error('[imap]', imapErrText(e));
+    try { client.close(); } catch {}
   }
 }
 
@@ -5978,6 +5988,7 @@ async function scanImap30Days() {
   if (_scanInProgress) return;
   _scanInProgress = true;
   const summary = { packages: 0, bills: 0, events: 0, appointments: 0 };
+  let client = null;
   try {
     const host = g('imap_host'), port = parseInt(g('imap_port') || '993');
     const user = g('imap_user'), pass = g('imap_pass');
@@ -5995,7 +6006,7 @@ async function scanImap30Days() {
 
     const { ImapFlow } = require('imapflow');
     const { simpleParser } = require('mailparser');
-    const client = new ImapFlow({ host, port, secure: port === 993, auth: { user, pass }, logger: false });
+    client = new ImapFlow({ host, port, secure: port === 993, auth: { user, pass }, logger: false });
     client.on('error', e => console.error('[imap]', e.message)); // an unhandled ImapFlow 'error' event kills the process
     const mbKey = `${user}:INBOX`;
 
@@ -6018,7 +6029,7 @@ async function scanImap30Days() {
         let body = '';
         try { const p = await simpleParser(msg.source); body = p.text || (p.html ? stripHtml(p.html) : ''); } catch {}
         _uidMark(msg.uid, mbKey);
-        batch.push({ subject, isDelivered, isPaid, isShipping, isBill, isAppt, body });
+        batch.push({ subject, isDelivered, isPaid, isShipping, isBill, isAppt, body, sent: msg.envelope?.date ? new Date(msg.envelope.date) : new Date() });
         // Deliberately capped so one scan can't run for hours against a large
         // inbox — but that means a backlog past 50 matching messages is left
         // unprocessed with no signal to the user. Surface it via `truncated`
@@ -6028,7 +6039,7 @@ async function scanImap30Days() {
     } finally { lock.release(); }
     try { await client.logout(); } catch {}
 
-    for (const { subject, isDelivered, isPaid, isShipping, isBill, isAppt, body } of batch) {
+    for (const { subject, isDelivered, isPaid, isShipping, isBill, isAppt, body, sent } of batch) {
       if (isDelivered) {
         const pkg = await callAiForPackage(subject, body).catch(() => null);
         const resolved = autoDeliverPackage(pkg, subject);
@@ -6036,7 +6047,7 @@ async function scanImap30Days() {
         else logUnmatched('delivery', subject, pkg?.is_shipping ? `${pkg.carrier || 'Unknown carrier'} ${pkg.tracking_number || ''}`.trim() : subject);
       } else if (isPaid) {
         const bill = await callAiForBill(subject, body).catch(() => null);
-        const resolved = autoPayBill(bill) || payNamedBill(`${subject} ${bill?.payee || ''}`);
+        const resolved = autoPayBill(bill, sent) || payNamedBill(`${subject} ${bill?.payee || ''}`, sent);
         if (resolved) summary.bills++;
         else logUnmatched('payment', subject, bill?.payee ? `${bill.payee}${bill.amount ? ' — $' + Number(bill.amount).toFixed(2) : ''}` : subject);
       } else if (isShipping) {
@@ -6079,6 +6090,7 @@ async function scanImap30Days() {
     summary.truncated = truncated;
   } catch (e) {
     console.error('[imap scan]', imapErrText(e));
+    try { client?.close(); } catch {}
     broadcastSSE('scan_complete', { ...summary, error: e?.message || 'Scan failed' });
     return;
   } finally {
